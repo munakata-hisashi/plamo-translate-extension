@@ -1,6 +1,12 @@
 // Background script for PLaMo Translate extension
 
 const SERVER_URL = 'http://localhost:8080';
+const HEALTH_CHECK_TTL_MS = 5000;
+
+let lastHealthCheck = {
+  checkedAt: 0,
+  ok: false
+};
 
 // Create context menu on installation
 chrome.runtime.onInstalled.addListener(() => {
@@ -15,6 +21,18 @@ chrome.runtime.onInstalled.addListener(() => {
     title: 'Translate to English (PLaMo)',
     contexts: ['selection']
   });
+
+  chrome.contextMenus.create({
+    id: 'translatePageToJapanese',
+    title: 'Translate Page to Japanese (PLaMo)',
+    contexts: ['page']
+  });
+
+  chrome.contextMenus.create({
+    id: 'translatePageToEnglish',
+    title: 'Translate Page to English (PLaMo)',
+    contexts: ['page']
+  });
 });
 
 // Handle context menu clicks
@@ -23,6 +41,26 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
     translateText(info.selectionText, 'English', 'Japanese', tab.id);
   } else if (info.menuItemId === 'translateToEnglish') {
     translateText(info.selectionText, 'Japanese', 'English', tab.id);
+  } else if (info.menuItemId === 'translatePageToJapanese') {
+    chrome.tabs.sendMessage(tab.id, {
+      type: 'translatePage',
+      from: 'English',
+      to: 'Japanese'
+    }, () => {
+      if (chrome.runtime.lastError) {
+        console.error('[Background] Error sending translatePage message:', chrome.runtime.lastError);
+      }
+    });
+  } else if (info.menuItemId === 'translatePageToEnglish') {
+    chrome.tabs.sendMessage(tab.id, {
+      type: 'translatePage',
+      from: 'Japanese',
+      to: 'English'
+    }, () => {
+      if (chrome.runtime.lastError) {
+        console.error('[Background] Error sending translatePage message:', chrome.runtime.lastError);
+      }
+    });
   }
 });
 
@@ -30,20 +68,10 @@ async function translateText(text, fromLang, toLang, tabId) {
   console.log(`[Background] Starting translation: "${text}" from ${fromLang} to ${toLang}`);
 
   try {
-    // Check if server is running
-    const healthCheck = await fetch(`${SERVER_URL}/health`).catch(() => null);
+    const isServerAvailable = await checkServerHealth();
 
-    if (!healthCheck || !healthCheck.ok) {
-      console.error('[Background] Server is not running');
-      chrome.tabs.sendMessage(tabId, {
-        type: 'showError',
-        message: 'Translation server is not running. Please start the server with: uv run translate_server.py'
-      }, (response) => {
-        if (chrome.runtime.lastError) {
-          console.error('[Background] Error sending message:', chrome.runtime.lastError);
-        }
-      });
-      return;
+    if (!isServerAvailable) {
+      throw new Error('Translation server is not running. Please start the server with: uv run translate_server.py');
     }
 
     // Show loading indicator
@@ -61,24 +89,7 @@ async function translateText(text, fromLang, toLang, tabId) {
 
     // Call translation API
     console.log('[Background] Calling translation API...');
-    const response = await fetch(`${SERVER_URL}/translate`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        text: text,
-        from: fromLang,
-        to: toLang
-      })
-    });
-
-    if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.error || 'Translation failed');
-    }
-
-    const result = await response.json();
+    const result = await callTranslationApi(text, fromLang, toLang);
     console.log('[Background] Translation result:', result.translated);
 
     // Send result to content script
@@ -101,11 +112,89 @@ async function translateText(text, fromLang, toLang, tabId) {
     console.error('[Background] Translation error:', error);
     chrome.tabs.sendMessage(tabId, {
       type: 'showError',
-      message: error.message
+      message: error.message || 'Translation failed'
     }, (response) => {
       if (chrome.runtime.lastError) {
         console.error('[Background] Error sending error message:', chrome.runtime.lastError);
       }
     });
   }
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message.type === 'translateText') {
+    handleTranslateRequest(message, sendResponse);
+    return true;
+  }
+
+  if (message.type === 'checkServer') {
+    checkServerHealth().then((ok) => {
+      sendResponse({ ok });
+    });
+    return true;
+  }
+
+  return false;
+});
+
+async function handleTranslateRequest(message, sendResponse) {
+  const text = message.text;
+  const fromLang = message.from || 'English';
+  const toLang = message.to || 'Japanese';
+
+  if (!text) {
+    sendResponse({ ok: false, error: 'No text provided' });
+    return;
+  }
+
+  try {
+    const isServerAvailable = await checkServerHealth();
+    if (!isServerAvailable) {
+      throw new Error('Translation server is not running. Please start the server with: uv run translate_server.py');
+    }
+
+    const result = await callTranslationApi(text, fromLang, toLang);
+    sendResponse({ ok: true, translated: result.translated, from: result.from, to: result.to });
+  } catch (error) {
+    sendResponse({ ok: false, error: error.message || 'Translation failed' });
+  }
+}
+
+async function callTranslationApi(text, fromLang, toLang) {
+  const response = await fetch(`${SERVER_URL}/translate`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      text: text,
+      from: fromLang,
+      to: toLang
+    })
+  });
+
+  if (!response.ok) {
+    let errorMessage = 'Translation failed';
+    try {
+      const error = await response.json();
+      errorMessage = error.error || errorMessage;
+    } catch (parseError) {
+      // Ignore JSON parse errors and use generic message.
+    }
+    throw new Error(errorMessage);
+  }
+
+  return await response.json();
+}
+
+async function checkServerHealth() {
+  const now = Date.now();
+  if (now - lastHealthCheck.checkedAt < HEALTH_CHECK_TTL_MS) {
+    return lastHealthCheck.ok;
+  }
+
+  const healthCheck = await fetch(`${SERVER_URL}/health`).catch(() => null);
+  const ok = !!healthCheck && healthCheck.ok;
+  lastHealthCheck = { checkedAt: now, ok };
+  return ok;
 }
